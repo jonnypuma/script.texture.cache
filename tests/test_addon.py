@@ -212,6 +212,29 @@ def test_service_on_settings_changed(tmp_path):
     assert monitor._schedule_was_on is True
 
 
+def test_refresh_next_scheduled_display_skips_unchanged(tmp_path):
+    _, settings_store = _install_kodi_stubs(tmp_path)
+    import importlib
+    import time
+    import xbmc
+    import common
+    importlib.reload(common)
+
+    logs = []
+    xbmc.log = lambda msg, level=1: logs.append(msg)
+    settings_store["enable_service"] = True
+    common._write_next_run(time.time() + 3600)
+
+    first = common.refresh_next_scheduled_display()
+    assert first != ""
+    assert any("next scheduled run is" in m for m in logs)
+
+    logs.clear()
+    second = common.refresh_next_scheduled_display()
+    assert second == first
+    assert not any("next scheduled run is" in m for m in logs)
+
+
 def test_package_build_zip(tmp_path):
     from tools.package import build_zip
 

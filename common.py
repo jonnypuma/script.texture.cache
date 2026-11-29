@@ -552,6 +552,9 @@ def refresh_next_scheduled_display():
         if nxt <= 0:
             nxt = ensure_future_next_run()
         text = format_local_time(nxt) if nxt else ""
+    current = get_setting("next_scheduled_run_display", "")
+    if current == text:
+        return text
     try:
         set_setting("next_scheduled_run_display", text)
     except Exception as e:

@@ -2,6 +2,15 @@
 
 All notable changes to Texture Cache Utility (`script.texture.cache`) are documented here.
 
+## 2.0.7 — 2026-11-22
+
+- Avoid rewriting `next_scheduled_run_display` and logging every 60 seconds when the next scheduled run time has not changed
+- Handle Kodi shutdown cleanly during active runs using `xbmc.Monitor.abortRequested()` and `waitForAbort()`
+- React immediately to `enable_service` changes in the background service via `onSettingsChanged()` and log the version dynamically from `addon.xml`
+- Replace regex XML patching in `_write_profile_setting` with `xml.etree.ElementTree` and atomic file replacement (`os.replace`)
+- Extract JSON-RPC and web server helpers into `webserver.py`
+- Add `tools/package.py` ZIP builder and `tests/test_addon.py` unit tests
+
 ## 2.0.6 — 2026-09-24
 
 - **Import local artwork (qax, c, R)** is in **Pick commands…** for the command box and the scheduled sequence, as well as **Run preset…**
