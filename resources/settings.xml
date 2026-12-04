@@ -247,6 +247,7 @@
           </constraints>
           <control type="edit" format="string">
             <heading>30193</heading>
+            <readonly>true</readonly>
           </control>
           <dependencies>
             <dependency type="visible" setting="enable_service">true</dependency>

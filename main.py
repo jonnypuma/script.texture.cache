@@ -4,11 +4,9 @@ Kodi addon wrapper for Milhouse's texturecache utility.
 https://github.com/xbmc/texturecache
 """
 
-import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 import threading
 import time
@@ -29,7 +27,9 @@ from common import (
     addon_path_native,
     addon_profile_native,
     append_run_history,
+    apply_repeat_to_next_run,
     clear_stop_request,
+    ensure_addon_profile,
     format_elapsed as _format_elapsed,
     get_bool as _get_bool,
     get_int as _get_int,
@@ -45,7 +45,6 @@ from common import (
     reclaim_orphaned_run_lock,
     refresh_addon,
     refresh_next_scheduled_display,
-    apply_repeat_to_next_run,
     release_run_lock,
     request_stop_run,
     set_bool as _set_bool,
@@ -55,6 +54,41 @@ from common import (
     wait_until_unlocked,
     write_live_status,
     write_scheduled_last_run,
+)
+
+from context_handler import (
+    CONTEXT_MATCH_BOTH,
+    CONTEXT_MATCH_DBID,
+    CONTEXT_MATCH_TITLE,
+    _DBTYPE_MIN_PROPS,
+    _DBTYPE_RPC,
+    _build_cache_cmd,
+    _jsonrpc_details,
+    _library_item_from_dbid,
+    _quote_cmd_arg,
+    _uniqueid_value,
+    run_context_item,
+)
+
+from results_ui import (
+    LAST_PATH_FILENAME,
+    OUTPUT_FILENAME,
+    STATUS_FILENAME,
+    _clipboard_supported,
+    _copy_to_clipboard,
+    _extract_summary,
+    _format_summary_plain,
+    _load_status_text,
+    _read_output_bounded,
+    _show_detail_pages,
+    _show_results_modal,
+    _write_status,
+    export_output,
+    find_writable_output_dir,
+    get_last_output_path,
+    get_last_status_path,
+    remember_output_path,
+    view_last_results,
 )
 
 from webserver import (
@@ -69,9 +103,8 @@ from webserver import (
     web_scheme_for_run,
 )
 
-OUTPUT_FILENAME = "texturecache_output.txt"
-LAST_PATH_FILENAME = "last_output_path.txt"
-STATUS_FILENAME = "last_run_status.txt"
+DROPFILE_FILENAME = "drop_invalid.json"
+LIVE_STATUS_MIN_INTERVAL = 3.0
 
 DESTRUCTIVE_COMMANDS = frozenset({
     "P", "R", "Xd", "d", "purge", "purgetest", "remove", "C", "lC", "set", "testset",
@@ -173,43 +206,44 @@ PICKER_COMMANDS = [
     ("Show version (version)", "version", False),
 ]
 
-# dbtype -> JSON-RPC details method, id key, result key, texturecache class, title field, properties
-_DBTYPE_RPC = {
-    "movie": ("VideoLibrary.GetMovieDetails", "movieid", "moviedetails", "movies", "title",
-              ["title", "uniqueid", "year"]),
-    "tvshow": ("VideoLibrary.GetTVShowDetails", "tvshowid", "tvshowdetails", "tvshows", "title",
-               ["title", "uniqueid", "year"]),
-    "episode": ("VideoLibrary.GetEpisodeDetails", "episodeid", "episodedetails", "tvshows", "showtitle",
-                ["title", "showtitle", "uniqueid", "season", "episode"]),
-    "season": ("VideoLibrary.GetSeasonDetails", "seasonid", "seasondetails", "tvshows", "showtitle",
-               ["title", "showtitle", "season", "tvshowid"]),
-    "artist": ("AudioLibrary.GetArtistDetails", "artistid", "artistdetails", "artists", "artist",
-               ["artist", "title"]),
-    "album": ("AudioLibrary.GetAlbumDetails", "albumid", "albumdetails", "albums", "title",
-              ["title", "artist"]),
-    "song": ("AudioLibrary.GetSongDetails", "songid", "songdetails", "songs", "title",
-             ["title", "artist", "album"]),
-    "musicvideo": ("VideoLibrary.GetMusicVideoDetails", "musicvideoid", "musicvideodetails", "musicvideos", "title",
-                   ["title", "artist", "uniqueid", "year"]),
-    "set": ("VideoLibrary.GetMovieSetDetails", "setid", "setdetails", "sets", "title",
-            ["title"]),
-}
 
-_DBTYPE_MIN_PROPS = {
-    "movie": ["title"],
-    "tvshow": ["title"],
-    "episode": ["title", "showtitle"],
-    "season": ["title", "showtitle", "season"],
-    "artist": ["artist"],
-    "album": ["title"],
-    "song": ["title"],
-    "musicvideo": ["title"],
-    "set": ["title"],
-}
-
-CONTEXT_MATCH_DBID = 0
-CONTEXT_MATCH_TITLE = 1
-CONTEXT_MATCH_BOTH = 2
+def split_command_sequence(raw):
+    """Split comma-separated commands while respecting single/double quotes."""
+    if not raw:
+        return []
+    commands = []
+    buf = []
+    quote = None
+    escaped = False
+    for ch in str(raw):
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            buf.append(ch)
+            escaped = True
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            buf.append(ch)
+            quote = ch
+            continue
+        if ch == ",":
+            item = "".join(buf).strip()
+            if item:
+                commands.append(item)
+            buf = []
+            continue
+        buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        commands.append(tail)
+    return commands
 
 
 class _Progress(object):
@@ -258,7 +292,7 @@ def pick_command_sequence(setting_id="cmd_sequence"):
     """Multi-select safe commands and write them into the sequence setting."""
     labels = [item[0] for item in PICKER_COMMANDS]
     current_raw = _get_setting(setting_id, "")
-    current_cmds = [c.strip() for c in current_raw.split(",") if c.strip()]
+    current_cmds = split_command_sequence(current_raw)
     preselect = []
     for i, (_label, base, _takes_media) in enumerate(PICKER_COMMANDS):
         for cmd in current_cmds:
@@ -322,7 +356,7 @@ def pick_command_sequence(setting_id="cmd_sequence"):
         if idx == 1:
             existing = []
             existing_keys = set()
-            for part in current_raw.split(","):
+            for part in split_command_sequence(current_raw):
                 key = " ".join(part.split())
                 if not key or key in existing_keys:
                     continue
@@ -342,76 +376,6 @@ def pick_command_sequence(setting_id="cmd_sequence"):
         _localized(30121, "Command sequence"),
         "%s\n\n%s" % (_localized(30065, "Command box now contains:"), new_seq),
     )
-
-
-def find_writable_output_dir():
-    temp_path = None
-    try:
-        temp_path = os.path.normpath(xbmcvfs.translatePath("special://temp"))
-    except Exception:
-        pass
-    candidates = [
-        addon_profile_native,
-        os.path.join(profile_path, "addon_data", "script.texture.cache") if profile_path else None,
-        os.path.join(os.path.expanduser("~"), ".kodi", "addon_data", "script.texture.cache"),
-        addon_path_native,
-        temp_path,
-    ]
-    for output_dir in candidates:
-        if not output_dir:
-            continue
-        output_dir = os.path.normpath(output_dir)
-        if not os.path.isdir(output_dir):
-            try:
-                os.makedirs(output_dir, exist_ok=True)
-            except OSError:
-                continue
-        candidate = os.path.join(output_dir, OUTPUT_FILENAME)
-        try:
-            with open(candidate, "a", encoding="utf-8"):
-                pass
-            return output_dir, candidate
-        except (IOError, OSError):
-            continue
-    return None, None
-
-
-def remember_output_path(path):
-    if not path or not addon_profile_native:
-        return
-    try:
-        if not os.path.isdir(addon_profile_native):
-            os.makedirs(addon_profile_native, exist_ok=True)
-        marker = os.path.join(addon_profile_native, LAST_PATH_FILENAME)
-        with open(marker, "w", encoding="utf-8") as f:
-            f.write(path)
-    except (IOError, OSError):
-        pass
-
-
-def get_last_output_path():
-    if addon_profile_native:
-        marker = os.path.join(addon_profile_native, LAST_PATH_FILENAME)
-        try:
-            with open(marker, "r", encoding="utf-8") as f:
-                path = f.read().strip()
-            if path and os.path.exists(path):
-                return path
-        except (IOError, OSError):
-            pass
-        fallback = os.path.join(addon_profile_native, OUTPUT_FILENAME)
-        if os.path.exists(fallback):
-            return fallback
-    _, candidate = find_writable_output_dir()
-    if candidate and os.path.exists(candidate):
-        return candidate
-    return None
-
-
-def get_last_status_path():
-    if addon_profile_native:
-        return os.path.join(addon_profile_native, STATUS_FILENAME)
-    return None
 
 
 def show_commands_help():
@@ -584,7 +548,7 @@ def build_from_preset():
     _label, template = PRESETS[idx]
     if template is None:
         raw = _get_setting("cmd_sequence", "c, R")
-        cmds = [c.strip() for c in raw.split(",") if c.strip()]
+        cmds = split_command_sequence(raw)
         return (cmds, None)
 
     media = ""
@@ -597,7 +561,7 @@ def build_from_preset():
         suffix = media if media else " all"
         return (["qax%s" % suffix, "c%s" % suffix, "R"], list(IMPORT_LOCAL_ARGS))
     cmd_str = template.format(media=media)
-    return ([c.strip() for c in cmd_str.split(",") if c.strip()], None)
+    return (split_command_sequence(cmd_str), None)
 
 
 def build_addon_args(include_password=True):
@@ -608,6 +572,10 @@ def build_addon_args(include_password=True):
         addon_args.append("@userdata=%s" % userdata_path)
     if os.path.exists(config_path):
         addon_args.append("@config=%s" % config_path)
+    if addon_profile_native and ensure_addon_profile():
+        addon_args.append(
+            "@cache.dropfile=%s" % os.path.join(addon_profile_native, DROPFILE_FILENAME)
+        )
 
     host, port, username, password = get_webserver_config()
     addon_args.append("@xbmc.host=%s" % host)
@@ -667,242 +635,19 @@ def redact_secrets(text):
     return text
 
 
-def _clipboard_supported():
-    try:
-        if xbmc.getCondVisibility("System.Platform.Android"):
-            return False
-    except Exception:
-        pass
-    return sys.platform.startswith("win") or sys.platform == "darwin"
-
-
-def _copy_to_clipboard(text):
-    if not text:
-        return False
-    try:
-        if sys.platform.startswith("win"):
-            proc = subprocess.Popen(["clip"], stdin=subprocess.PIPE)
-            proc.communicate(text.encode("utf-16le"))
-            return proc.returncode == 0
-        if sys.platform == "darwin":
-            proc = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
-            proc.communicate(text.encode("utf-8"))
-            return proc.returncode == 0
-    except Exception:
-        return False
-    return False
-
-
-def export_output(output_file):
-    if not output_file or not os.path.exists(output_file):
-        xbmcgui.Dialog().ok(_localized(30030, "Export"), "No output file found.")
-        return
-    choices = [
-        _localized(30031, "Show file path"),
-        _localized(30032, "Copy path to clipboard"),
-        _localized(30033, "Open folder (FileManager)"),
-    ]
-    idx = xbmcgui.Dialog().select(_localized(30030, "Export"), choices)
-    if idx == 0:
-        xbmcgui.Dialog().ok(_localized(30030, "Export"), output_file)
-    elif idx == 1:
-        if _clipboard_supported() and _copy_to_clipboard(output_file):
-            xbmcgui.Dialog().notification(
-                _localized(30030, "Export"),
-                _localized(30068, "Path copied to clipboard."),
-                xbmcgui.NOTIFICATION_INFO,
-                4000,
-            )
+def redact_argv(argv):
+    """Redact secrets per argv token so values containing spaces are fully masked."""
+    out = []
+    for token in (argv or []):
+        s = str(token)
+        low = s.lower()
+        if low.startswith("@webserver.password="):
+            out.append("@webserver.password=***")
+        elif low.startswith("@omdb.apikey="):
+            out.append("@omdb.apikey=***")
         else:
-            xbmcgui.Dialog().ok(
-                _localized(30032, "Copy path to clipboard"),
-                "Clipboard is not available on this device.\n\nPath:\n%s" % output_file,
-            )
-    elif idx == 2:
-        folder = os.path.dirname(output_file)
-        try:
-            xbmc.executebuiltin("ActivateWindow(FileManager,%s,return)" % folder)
-        except Exception:
-            xbmcgui.Dialog().ok(_localized(30030, "Export"), "Folder:\n%s" % folder)
-
-
-def _extract_summary(content):
-    summary_marker = "Cache pre-load activity summary"
-    lines = content.split("\n")
-    summary_lines = []
-    rest_before = []
-    rest_after = []
-    in_summary = False
-    for i, line in enumerate(lines):
-        if summary_marker in line:
-            in_summary = True
-            summary_lines.append(line)
-            continue
-        if in_summary:
-            summary_lines.append(line)
-            if "TOTAL RUNTIME:" in line:
-                rest_after = lines[i + 1:]
-                break
-            continue
-        rest_before.append(line)
-    if not summary_lines:
-        return None, content
-    summary = "\n".join(summary_lines)
-    rest = "\n".join(rest_before + rest_after)
-    return summary, rest
-
-
-def _format_summary_plain(summary_raw):
-    lines = summary_raw.split("\n")
-    header = None
-    totals = []
-    timing = []
-
-    for line in lines:
-        s = line.strip()
-        if "Cache pre-load activity summary" in line:
-            header = line.strip().rstrip(":")
-            continue
-        if s.startswith("|") or s.startswith("-") or s.startswith("=") or not s:
-            continue
-        if ":" in line and (
-            "Loading:" in line or "Parsing:" in line or "Comparing:" in line or "TOTAL RUNTIME:" in line
-        ):
-            timing.append(line.strip())
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) >= 2:
-            cat = parts[0].strip()
-            val = parts[-1].strip() if parts[-1] else "-"
-            if not cat or not cat.replace("-", "").replace("=", "").strip():
-                continue
-            if cat.replace("-", "").replace(".", "").isdigit():
-                continue
-            totals.append((cat, val))
-
-    if not header and not totals:
-        return summary_raw
-
-    result = []
-    if header:
-        result.append(header)
-        result.append("=" * min(60, len(header)))
-        result.append("")
-
-    order = [
-        "Not in Cache", "Stale Item", "Skipped", "Duplicate", "Ignored",
-        "Cached", "Deleted", "Error", "Undefined", "Season-all", "TOTAL",
-    ]
-    seen = set()
-    for cat in order:
-        for c, v in totals:
-            if c == cat:
-                result.append("%-14s %s" % (c + ":", v))
-                seen.add(c)
-                break
-    for c, v in totals:
-        if c not in seen:
-            result.append("%-14s %s" % (c + ":", v))
-
-    if timing:
-        result.append("")
-        result.append("-" * 40)
-        for t in timing:
-            result.append(t)
-
-    return "\n".join(result) if result else summary_raw
-
-
-def _load_status_text():
-    path = get_last_status_path()
-    if not path or not os.path.exists(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
-    except (IOError, OSError):
-        return None
-
-
-def _show_results_modal(output_file, status_text=None):
-    """Summary-first results, optional status, export, log path."""
-    if not output_file or not os.path.exists(output_file):
-        if status_text:
-            xbmcgui.Dialog().textviewer(_localized(30040, "Run status"), status_text)
-        return
-    try:
-        with open(output_file, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-        max_chars = 1024 * 1024
-        tail_chars = 256 * 1024
-        truncated = len(content) > max_chars
-
-        if truncated:
-            tail_content = content[-tail_chars:] if len(content) > tail_chars else content
-            summary, _ = _extract_summary(tail_content)
-            rest = content[:max_chars] + "\n\n... [truncated - full file: %s]" % output_file
-        else:
-            summary, rest = _extract_summary(content)
-
-        if status_text is None:
-            status_text = _load_status_text()
-
-        choices = []
-        pages = []
-
-        if status_text:
-            choices.append(_localized(30040, "Run status"))
-            pages.append(status_text)
-
-        if summary:
-            choices.append(_localized(30041, "Summary"))
-            pages.append(_format_summary_plain(summary))
-
-        choices.append(_localized(30042, "Full log path"))
-        pages.append(output_file)
-
-        choices.append(_localized(30030, "Export…"))
-        pages.append(None)
-
-        choices.append(_localized(30043, "Details…"))
-        pages.append(("details", rest))
-
-        while True:
-            idx = xbmcgui.Dialog().select(_localized(30044, "Texture Cache - Results"), choices)
-            if idx < 0:
-                break
-            page = pages[idx]
-            if page is None:
-                export_output(output_file)
-                continue
-            if isinstance(page, tuple) and page[0] == "details":
-                _show_detail_pages(page[1])
-                continue
-            xbmcgui.Dialog().textviewer(choices[idx], page if page else "")
-    except (IOError, OSError) as e:
-        xbmc.log("Texture Cache Addon: Could not read output file - %s" % str(e), xbmc.LOGERROR)
-
-
-def _show_detail_pages(rest):
-    page_size = 80
-    rest_lines = rest.split("\n")
-    num_pages = max(1, (len(rest_lines) + page_size - 1) // page_size)
-    labels = ["Page %d of %d" % (i + 1, num_pages) for i in range(num_pages)]
-    idx = xbmcgui.Dialog().select(_localized(30043, "Details…"), labels)
-    if idx >= 0:
-        chunk = "\n".join(rest_lines[idx * page_size:(idx + 1) * page_size])
-        xbmcgui.Dialog().textviewer(labels[idx], chunk)
-
-
-def view_last_results():
-    path = get_last_output_path()
-    if not path:
-        xbmcgui.Dialog().ok(
-            _localized(30045, "Last results"),
-            "No previous results found. Run a command sequence first.",
-        )
-        return
-    _show_results_modal(path)
+            out.append(redact_secrets(s))
+    return out
 
 
 def _publish_live_status(state, commands, run_source, index=0, cmd="", percent=0, message="", elapsed=""):
@@ -1005,8 +750,6 @@ def show_background_status():
         lines.append("Last state: %s" % (data_state or "idle"))
         lines.append("")
         lines.append("Last recorded details:")
-    elif running:
-        lines.append("State: running (details not written yet)")
 
     if running and age is not None and age > LOCK_STALE_SECONDS:
         lines.append(_localized(
@@ -1199,7 +942,7 @@ def run_commands(commands=None, interactive=True, run_source="gui", extra_args=N
                 "No commands found in settings.\n\nAdd commands in Add-on settings (e.g. c, R, p)",
             )
             return
-        commands = [c.strip() for c in raw_input.split(",") if c.strip()]
+        commands = split_command_sequence(raw_input)
 
     if not commands:
         xbmcgui.Dialog().ok(_localized(30046, "Error"), "No valid commands.")
@@ -1342,7 +1085,7 @@ def _run_commands_locked(commands, interactive=True, run_source="gui", extra_arg
         argv = addon_args + cmd_extra + argv_cmd
 
         xbmc.log(
-            "Texture Cache Addon: Running %s" % redact_secrets(" ".join(argv)),
+            "Texture Cache Addon: Running %s" % " ".join(redact_argv(argv)),
             xbmc.LOGINFO,
         )
 
@@ -1372,9 +1115,12 @@ def _run_commands_locked(commands, interactive=True, run_source="gui", extra_arg
         start_time = time.time()
         poll_interval = 0.4
         cmd_cancelled = False
+        last_live_key = None
+        last_live_ts = 0.0
 
         while thread.is_alive():
-            elapsed = int(time.time() - start_time)
+            now = time.time()
+            elapsed = int(now - start_time)
             base_pct = int((i / float(len(commands))) * 100) if commands else 0
             tc_pct = getattr(texturecache, "progress_percent", -1)
             if isinstance(tc_pct, (int, float)) and tc_pct >= 0:
@@ -1391,16 +1137,20 @@ def _run_commands_locked(commands, interactive=True, run_source="gui", extra_arg
                 msg = "[%d/%d] %s... (%s)" % (i + 1, len(commands), cmd, _format_elapsed(elapsed))
 
             progress.update(max(0, min(100, percent)), msg)
-            _publish_live_status(
-                "running",
-                commands,
-                run_source,
-                index=i + 1,
-                cmd=cmd,
-                percent=percent,
-                message=msg,
-                elapsed=_format_elapsed(elapsed),
-            )
+            live_key = (i + 1, cmd, percent, tc_msg)
+            if live_key != last_live_key or (now - last_live_ts) >= LIVE_STATUS_MIN_INTERVAL:
+                _publish_live_status(
+                    "running",
+                    commands,
+                    run_source,
+                    index=i + 1,
+                    cmd=cmd,
+                    percent=percent,
+                    message=msg,
+                    elapsed=_format_elapsed(elapsed),
+                )
+                last_live_key = live_key
+                last_live_ts = now
 
             if _run_should_stop(progress, monitor):
                 cmd_cancelled = True
@@ -1556,20 +1306,6 @@ def _notify_run_finished(run_source, interactive, sequence_failed, cancelled):
     xbmcgui.Dialog().notification(title, msg, icon, 8000 if run_source == "service" else 5000)
 
 
-def _write_status(status_lines):
-    path = get_last_status_path()
-    if not path:
-        return
-    try:
-        folder = os.path.dirname(path)
-        if folder and not os.path.isdir(folder):
-            os.makedirs(folder, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("\n".join(status_lines) + "\n")
-    except (IOError, OSError):
-        pass
-
-
 def show_main_menu():
     refresh_next_scheduled_display()
     while True:
@@ -1633,182 +1369,13 @@ def show_main_menu():
             continue
 
 
-def _uniqueid_value(details):
-    uid = details.get("uniqueid") or {}
-    if isinstance(uid, dict):
-        for key in ("imdb", "tmdb", "tvdb", "musicbrainz"):
-            if uid.get(key):
-                return str(uid[key])
-        for value in uid.values():
-            if value:
-                return str(value)
-    return ""
-
-
-def _jsonrpc_details(method, id_key, dbid_int, result_key, properties):
-    data = _jsonrpc(method, {id_key: dbid_int, "properties": properties})
-    if data.get("error"):
-        xbmc.log(
-            "Texture Cache Addon: %s failed for id %s: %s"
-            % (method, dbid_int, data.get("error")),
-            xbmc.LOGWARNING,
-        )
-        return {}
-    return (data.get("result") or {}).get(result_key) or {}
-
-
-def _library_item_from_dbid(dbtype, dbid):
-    spec = _DBTYPE_RPC.get(dbtype)
-    if not spec:
-        return None
-    method, id_key, result_key, mediaclass, title_field, props = spec
-    try:
-        dbid_int = int(dbid)
-    except (TypeError, ValueError):
-        return None
-    details = _jsonrpc_details(method, id_key, dbid_int, result_key, props)
-    if not details:
-        details = _jsonrpc_details(
-            method, id_key, dbid_int, result_key, _DBTYPE_MIN_PROPS.get(dbtype, ["title"])
-        )
-    if not details:
-        return None
-    title = (details.get(title_field) or details.get("title") or details.get("label") or "").strip()
-    if dbtype in ("episode", "season") and not title:
-        title = (details.get("showtitle") or "").strip()
-    return {
-        "mediaclass": mediaclass,
-        "title": title,
-        "uniqueid": _uniqueid_value(details),
-        "year": details.get("year"),
-    }
-
-
-def run_context_item():
-    """Cache artwork for the focused library item (DBID, title, or both)."""
-    content = (xbmc.getInfoLabel("Container.Content") or "").lower()
-    list_title = xbmc.getInfoLabel("ListItem.Title") or xbmc.getInfoLabel("ListItem.Label") or ""
-    dbtype = (xbmc.getInfoLabel("ListItem.DBTYPE") or "").lower()
-    showtitle = xbmc.getInfoLabel("ListItem.TVShowTitle") or ""
-    dbid = (xbmc.getInfoLabel("ListItem.DBID") or "").strip()
-    match_mode = _get_int("context_match", CONTEXT_MATCH_DBID)
-
-    media_map = {
-        "movies": "movies", "movie": "movies",
-        "tvshows": "tvshows", "tvshow": "tvshows",
-        "episodes": "tvshows", "episode": "tvshows",
-        "seasons": "tvshows", "season": "tvshows",
-        "artists": "artists", "artist": "artists",
-        "albums": "albums", "album": "albums",
-        "songs": "songs", "song": "songs",
-        "musicvideos": "musicvideos", "musicvideo": "musicvideos",
-        "sets": "sets", "set": "sets",
-    }
-
-    mediaclass = media_map.get(dbtype) or media_map.get(content)
-    if not mediaclass:
-        xbmcgui.Dialog().ok(
-            _localized(30000, "Texture Cache"),
-            _localized(30095, "Context cache is available for movies, TV, music, and sets."),
-        )
-        return
-
-    is_episode_or_season = dbtype in ("episode", "episodes", "season", "seasons")
-    title_filter = list_title
-    if is_episode_or_season and showtitle:
-        title_filter = showtitle
-
-    extra_args = []
-    display_name = title_filter
-    resolved = None
-    cmd = ""
-    used_title_fallback = False
-
-    if match_mode in (CONTEXT_MATCH_DBID, CONTEXT_MATCH_BOTH):
-        resolved = _library_item_from_dbid(dbtype, dbid) if dbid else None
-        if not resolved:
-            used_title_fallback = True
-            if not title_filter:
-                xbmcgui.Dialog().ok(
-                    _localized(30000, "Texture Cache"),
-                    _localized(30089, "Could not resolve library ID %s; using the list title instead.")
-                    % (dbid or "(empty)"),
-                )
-                return
-            xbmcgui.Dialog().notification(
-                _localized(30000, "Texture Cache"),
-                _localized(30089, "Could not resolve library ID %s; using the list title instead.")
-                % (dbid or "(empty)"),
-                xbmcgui.NOTIFICATION_INFO,
-                5000,
-            )
-            extra_args = []
-            cmd = 'c %s "%s"' % (mediaclass, title_filter.replace('"', ""))
-            display_name = title_filter
-        else:
-            mediaclass = resolved["mediaclass"]
-            display_name = resolved["title"] or title_filter
-            if match_mode == CONTEXT_MATCH_BOTH:
-                check = (title_filter or list_title or "").strip().lower()
-                got = (resolved["title"] or "").strip().lower()
-                if check and got and check not in got and got not in check:
-                    xbmcgui.Dialog().ok(
-                        _localized(30000, "Texture Cache"),
-                        "DBID and title do not match:\n\nID title: %s\nList title: %s"
-                        % (resolved["title"], title_filter or list_title),
-                    )
-                    return
-            if resolved["uniqueid"] and dbtype == "movie":
-                extra_args = ["@filter.operator=is", "@filter=uniqueid"]
-                cmd = 'c movies "%s"' % resolved["uniqueid"].replace('"', "")
-            elif resolved["uniqueid"] and dbtype == "tvshow":
-                extra_args = ["@filter.operator=is", "@filter=uniqueid"]
-                cmd = 'c tvshows "%s"' % resolved["uniqueid"].replace('"', "")
-            else:
-                extra_args = ["@filter.operator=is"]
-                cmd = 'c %s "%s"' % (mediaclass, (resolved["title"] or title_filter).replace('"', ""))
-
-    if match_mode == CONTEXT_MATCH_TITLE or (match_mode == CONTEXT_MATCH_BOTH and not resolved and not cmd):
-        if not title_filter:
-            xbmcgui.Dialog().ok(
-                _localized(30000, "Texture Cache"),
-                _localized(30096, "Could not determine item title."),
-            )
-            return
-        extra_args = []
-        cmd = 'c %s "%s"' % (mediaclass, title_filter.replace('"', ""))
-        display_name = title_filter
-
-    if not cmd or not cmd.split()[-1].strip('"'):
-        xbmcgui.Dialog().ok(
-            _localized(30000, "Texture Cache"),
-            _localized(30097, "Could not determine item to cache."),
-        )
-        return
-
-    match_label = ("library ID", "title", "library ID + title")[max(0, min(2, match_mode))]
-    if used_title_fallback:
-        match_label = "title (library ID fallback)"
-    msg = "Cache missing artwork for:\n\n%s (%s)\nMatch: %s\n\nCommand: %s" % (
-        display_name, mediaclass, match_label, cmd,
-    )
-    if is_episode_or_season:
-        msg += "\n\n" + _localized(
-            30088,
-            "This will cache artwork for the TV show, not only this episode or season.",
-        )
-    if not xbmcgui.Dialog().yesno(_localized(30000, "Texture Cache"), msg):
-        return
-    run_commands([cmd], run_source="context", extra_args=extra_args)
-
-
 def run_service_tick():
     """Called from service.py when schedule conditions are met."""
     if library_is_scanning():
         xbmc.log("Texture Cache Addon: Scheduled run skipped, library scan in progress", xbmc.LOGINFO)
         return
     raw = _get_setting("service_cmd_sequence", "") or _get_setting("cmd_sequence", "c, R")
-    commands = [c.strip() for c in raw.split(",") if c.strip()]
+    commands = split_command_sequence(raw)
     if not commands:
         return
     xbmc.log("Texture Cache Addon: Scheduled run starting: %s" % raw, xbmc.LOGINFO)

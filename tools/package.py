@@ -11,7 +11,9 @@ REQUIRED_PATHS = (
     "addon.xml",
     "common.py",
     "context.py",
+    "context_handler.py",
     "main.py",
+    "results_ui.py",
     "service.py",
     "texturecache.py",
     "webserver.py",
@@ -25,6 +27,10 @@ EXCLUDED_DIRS = frozenset({
     "__pycache__",
     "dist",
     "tests",
+})
+
+EXCLUDED_RELPATHS = frozenset({
+    "tools/package.py",
 })
 
 EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".tmp")
@@ -68,8 +74,10 @@ def build_zip(repo_root, output_path=None):
                 if filename.startswith(".") or filename.endswith(EXCLUDED_SUFFIXES):
                     continue
                 full_path = os.path.join(dirpath, filename)
-                rel_path = os.path.relpath(full_path, repo_root)
-                arcname = "%s/%s" % (addon_id, rel_path.replace(os.sep, "/"))
+                rel_path = os.path.relpath(full_path, repo_root).replace(os.sep, "/")
+                if rel_path in EXCLUDED_RELPATHS:
+                    continue
+                arcname = "%s/%s" % (addon_id, rel_path)
                 zf.write(full_path, arcname)
                 file_count += 1
 

@@ -9319,12 +9319,26 @@ def main(argv):
 
   tc_exit(EXIT_CODE)
 
+def _redact_args(args_list):
+  safe = []
+  for token in (args_list or []):
+    s = str(token)
+    low = s.lower()
+    if low.startswith("@webserver.password="):
+      safe.append("@webserver.password=***")
+    elif low.startswith("@omdb.apikey="):
+      safe.append("@omdb.apikey=***")
+    else:
+      safe.append(_KodiLogStream._redact(s))
+  return safe
+
+
 def kodi_log(msg, level=None):
   """Log to Kodi when running as addon. No-op when xbmc unavailable (CLI mode)."""
   try:
     import xbmc  # type: ignore[import-untyped]
     lvl = level if level is not None else xbmc.LOGINFO
-    xbmc.log("TextureCache: %s" % msg, lvl)
+    xbmc.log("TextureCache: %s" % _KodiLogStream._redact(str(msg)), lvl)
   except Exception:
     pass
 
@@ -9343,14 +9357,15 @@ def addon_entry(args_list):
   if stopped.is_set():
     kodi_log("Command cancelled before it started.")
     return
+  safe_args = _redact_args(args_list)
   try:
     main(args_list)
-    kodi_log("Command %s completed successfully." % args_list)
+    kodi_log("Command %s completed successfully." % safe_args)
   except SystemExit as e:
     if e.code != 0:
       try:
         import xbmc  # type: ignore[import-untyped]
-        kodi_log("Command %s exited with code %s" % (args_list, e.code), level=xbmc.LOGERROR)
+        kodi_log("Command %s exited with code %s" % (safe_args, e.code), level=xbmc.LOGERROR)
       except Exception:
         pass
     raise

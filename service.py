@@ -30,6 +30,7 @@ class TextureCacheMonitor(xbmc.Monitor):
         self._schedule_was_on = None
         self._common = None
         self._settings_dirty = True
+        self._in_settings_changed = False
 
     def _get_common(self):
         if self._common is None:
@@ -52,10 +53,13 @@ class TextureCacheMonitor(xbmc.Monitor):
         return enabled
 
     def onSettingsChanged(self):
-        global addon
-        addon = xbmcaddon.Addon()
-        self._settings_dirty = True
+        if self._in_settings_changed:
+            return
+        self._in_settings_changed = True
         try:
+            global addon
+            addon = xbmcaddon.Addon()
+            self._settings_dirty = True
             common = self._get_common()
             common.refresh_addon()
             enabled = self._sync_schedule_toggle(common)
@@ -64,6 +68,8 @@ class TextureCacheMonitor(xbmc.Monitor):
                 common.refresh_next_scheduled_display()
         except Exception as e:
             xbmc.log("Texture Cache Service: onSettingsChanged error - %s" % e, xbmc.LOGERROR)
+        finally:
+            self._in_settings_changed = False
 
     def _maybe_run(self):
         try:

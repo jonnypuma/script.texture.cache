@@ -4,6 +4,7 @@
 import errno
 import json
 import os
+import sys
 import threading
 import time
 
@@ -103,14 +104,17 @@ def get_setting(setting_id, default=""):
 def set_setting(setting_id, value):
     refresh_addon()
     value = "" if value is None else str(value)
-    try:
-        addon.setSetting(setting_id, value)
-    except Exception as e:
-        schedule_verbose("setSetting %s failed: %s" % (setting_id, e))
+    wrote = False
     try:
         addon.setSettingString(setting_id, value)
+        wrote = True
     except Exception as e:
         schedule_verbose("setSettingString %s failed: %s" % (setting_id, e))
+    if not wrote:
+        try:
+            addon.setSetting(setting_id, value)
+        except Exception as e:
+            schedule_verbose("setSetting %s failed: %s" % (setting_id, e))
     readback = get_setting(setting_id, "")
     patched = False
     if readback != value:
@@ -280,6 +284,35 @@ def wait_until_unlocked(timeout=90.0, progress=None, message=""):
     return True
 
 
+def _atomic_write(path, content):
+    """Write text atomically via a same-directory temp file and os.replace."""
+    folder = os.path.dirname(path)
+    if folder and not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+    tmp_path = "%s.%s.%s.tmp" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        last_err = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(0.02)
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def write_live_status(payload):
     path = live_status_path()
     if not path or not ensure_addon_profile():
@@ -287,8 +320,7 @@ def write_live_status(payload):
     data = dict(payload or {})
     data["updated"] = time.time()
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        _atomic_write(path, json.dumps(data))
     except (IOError, OSError, TypeError, ValueError):
         pass
 
@@ -323,8 +355,7 @@ def write_scheduled_last_run(ts=None, update_display=True):
     if ts is None:
         ts = time.time()
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("%s\n" % ts)
+        _atomic_write(path, "%s\n" % ts)
     except (IOError, OSError):
         return
     if update_display:
@@ -391,8 +422,7 @@ def _write_next_run(ts):
     if not path or not ensure_addon_profile():
         return False
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("%s\n" % float(ts))
+        _atomic_write(path, "%s\n" % float(ts))
         return True
     except (IOError, OSError, TypeError, ValueError):
         return False
@@ -406,7 +436,8 @@ def clear_next_scheduled_run():
             os.remove(path)
         except (IOError, OSError):
             pass
-    set_setting("next_scheduled_run_display", "")
+    if get_setting("next_scheduled_run_display", "") != "":
+        set_setting("next_scheduled_run_display", "")
 
 
 def next_run_is_future(now=None):
@@ -429,11 +460,11 @@ def restart_schedule_from_now():
     """Blank a passed or missing next-run time and set it to now plus 2 hours."""
     now = time.time()
     schedule_verbose("replace next run with now+2h; profile %s" % addon_profile_native)
-    set_setting("next_scheduled_run_display", "")
     nxt = now + DEFAULT_NEXT_DELAY_SECONDS
     wrote = _write_next_run(nxt)
     text = format_local_time(nxt)
-    set_setting("next_scheduled_run_display", text)
+    if get_setting("next_scheduled_run_display", "") != text:
+        set_setting("next_scheduled_run_display", text)
     schedule_verbose("next file write %s value %s" % (wrote, text))
     xbmc.log("Texture Cache Addon: next scheduled run set to %s" % text, xbmc.LOGINFO)
     return nxt
@@ -489,7 +520,12 @@ def on_schedule_toggle():
         % (enabled, get_setting("next_scheduled_run_display", ""), _read_next_run(), addon_profile_native)
     )
     if enabled:
-        restart_schedule_from_now()
+        now = time.time()
+        existing = _read_next_run()
+        if existing > now and abs((existing - now) - DEFAULT_NEXT_DELAY_SECONDS) < 15:
+            refresh_next_scheduled_display()
+        else:
+            restart_schedule_from_now()
     else:
         clear_next_scheduled_run()
         schedule_verbose("toggle cleared next run")
@@ -592,8 +628,7 @@ def append_run_history(entry):
     items.insert(0, row)
     items = items[:HISTORY_LIMIT]
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(items, f)
+        _atomic_write(path, json.dumps(items))
     except (IOError, OSError, TypeError, ValueError):
         pass
 
@@ -620,12 +655,31 @@ def _pid_is_alive(pid):
         return False
     if pid <= 0:
         return False
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
     try:
         os.kill(pid, 0)
         return True
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, SystemError, ValueError):
         return False
 
 
@@ -666,8 +720,7 @@ def _read_lock_info(path):
 
 
 def _write_lock_contents(path, token, timestamp, tag, session_id=""):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("%s\n%s\n%s\n%s\n" % (token, timestamp, tag, session_id or ""))
+    _atomic_write(path, "%s\n%s\n%s\n%s\n" % (token, timestamp, tag, session_id or ""))
 
 
 def _remove_lock_file(reason=""):
@@ -765,12 +818,14 @@ def begin_kodi_session():
     _session_id = "%s-%s" % (os.getpid(), time.time())
     path = session_path()
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({
+        _atomic_write(
+            path,
+            json.dumps({
                 "id": _session_id,
                 "pid": os.getpid(),
                 "started": time.time(),
-            }, f)
+            }),
+        )
     except (IOError, OSError, TypeError, ValueError) as e:
         xbmc.log("Texture Cache Addon: could not write session file - %s" % e, xbmc.LOGWARNING)
     xbmc.log("Texture Cache Addon: Kodi session %s" % _session_id, xbmc.LOGINFO)

@@ -2,6 +2,17 @@
 
 All notable changes to Texture Cache Utility (`script.texture.cache`) are documented here.
 
+## 2.0.8 — 2026-12-04
+
+- Fix plaintext `@webserver.password` and `@omdb.apikey` leak in `texturecache.py` `kodi_log()` / `addon_entry()`, and redact `argv` per-token in `main.py` so passwords containing spaces are fully masked
+- Remove hardcoded `/data/.kodi/...` `cache.dropfile` path from `texturecache.cfg` and pass `@cache.dropfile=<addon_profile>/drop_invalid.json` dynamically for all platforms
+- Use atomic writes (`os.replace`) for `run.lock`, `live_status.json`, `run_history.json`, `kodi_session.json`, and schedule stamps to prevent truncated-read lock races
+- Throttle `live_status.json` disk writes during long runs (write on progress change or every 3s instead of every 0.4s)
+- Avoid double settings writes in `set_setting()`, add `<readonly>true</readonly>` to `next_scheduled_run_display`, and guard `service.py` `onSettingsChanged()` against re-entrant/competing schedule toggles
+- Use Windows `OpenProcess` / `GetExitCodeProcess` in `_pid_is_alive()` and catch `(OSError, SystemError, ValueError)` on POSIX
+- Add quote-aware `split_command_sequence()` so titles/filters with commas are not broken, and safely quote context-menu arguments
+- Extract `results_ui.py` and `context_handler.py` from `main.py`, add bounded head/tail log reading for large output files, extract summaries from all commands in a sequence, keep the Details page picker open across pages, add Linux clipboard (`wl-copy`/`xclip`/`xsel`) support, remove unreachable dead code, and exclude `tools/package.py` from release ZIPs
+
 ## 2.0.7 — 2026-11-22
 
 - Avoid rewriting `next_scheduled_run_display` and logging every 60 seconds when the next scheduled run time has not changed
