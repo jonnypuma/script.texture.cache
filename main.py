@@ -175,7 +175,10 @@ COMMAND_LABELS = {
 }
 
 MEDIA_TYPES = [
-    ("All media", ""),
+    ("All media (skip songs)", ""),
+    ("All media (including songs)", " all"),
+    ("Video (movies, sets, TV shows)", " video"),
+    ("Audio (albums, artists, songs)", " audio"),
     ("Movies", " movies"),
     ("TV shows", " tvshows"),
     ("Music videos", " musicvideos"),
@@ -331,8 +334,7 @@ def pick_command_sequence(setting_id="cmd_sequence"):
     seen = set()
     for _label, base, takes_media in chosen:
         if base == "importlocal":
-            suffix = media if media else " all"
-            pieces = ["qax%s" % suffix, "c%s" % suffix, "R"]
+            pieces = _build_import_local_commands(media)
         else:
             pieces = [(base + media).strip() if takes_media else base]
         for cmd in pieces:
@@ -539,6 +541,23 @@ def select_media_suffix():
     return MEDIA_TYPES[idx][1]
 
 
+def _build_import_local_commands(media):
+    """Build commands for Import local artwork without loading songs in qax.
+
+    texturecache's qax only rescans video classes (movies, sets, tvshows,
+    musicvideos), so All-media runs scope qax to video while keeping the
+    chosen media scope for caching.
+    """
+    media = media or ""
+    if media in ("", " all"):
+        qax_cmd = "qax video"
+        cache_cmd = ("c%s" % media).strip()
+    else:
+        qax_cmd = ("qax%s" % media).strip()
+        cache_cmd = ("c%s" % media).strip()
+    return [qax_cmd, cache_cmd, "R"]
+
+
 def build_from_preset():
     """Return (commands, extra_args) or None when the user cancels."""
     labels = [p[0] for p in PRESETS]
@@ -557,9 +576,7 @@ def build_from_preset():
         if media is None:
             return None
     if template.startswith("importlocal"):
-        # Bare qax drops songs. "all" keeps every class, including songs.
-        suffix = media if media else " all"
-        return (["qax%s" % suffix, "c%s" % suffix, "R"], list(IMPORT_LOCAL_ARGS))
+        return (_build_import_local_commands(media), list(IMPORT_LOCAL_ARGS))
     cmd_str = template.format(media=media)
     return (split_command_sequence(cmd_str), None)
 

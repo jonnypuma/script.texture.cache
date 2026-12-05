@@ -2,6 +2,11 @@
 
 All notable changes to Texture Cache Utility (`script.texture.cache`) are documented here.
 
+## 2.0.9 — 2026-12-05
+
+- Add **Video (movies, sets, TV shows)**, **Audio (albums, artists, songs)**, and separate **All media (skip songs)** / **All media (including songs)** options to the Media type picker
+- Update **Import local artwork (qax, c, R)** for All media so `qax` runs as `qax video` (since `qax` only rescans video classes) instead of wasting time loading songs it cannot rescan, while `c` / `c all` still caches the chosen scope
+
 ## 2.0.8 — 2026-12-04
 
 - Fix plaintext `@webserver.password` and `@omdb.apikey` leak in `texturecache.py` `kodi_log()` / `addon_entry()`, and redact `argv` per-token in `main.py` so passwords containing spaces are fully masked

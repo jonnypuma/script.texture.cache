@@ -238,6 +238,14 @@ def test_split_command_sequence_and_context_quoting(tmp_path):
     cmd = context_handler._build_cache_cmd("movies", 'Good, "Bad" & Ugly')
     assert shlex.split(cmd) == ["c", "movies", 'Good, "Bad" & Ugly']
 
+    suffixes = {suffix for _label, suffix in main.MEDIA_TYPES}
+    assert {"", " all", " video", " audio", " movies", " tvshows"}.issubset(suffixes)
+
+    assert main._build_import_local_commands("") == ["qax video", "c", "R"]
+    assert main._build_import_local_commands(" all") == ["qax video", "c all", "R"]
+    assert main._build_import_local_commands(" video") == ["qax video", "c video", "R"]
+    assert main._build_import_local_commands(" movies") == ["qax movies", "c movies", "R"]
+
 
 def test_results_multi_summary_and_bounded_read(tmp_path):
     _install_kodi_stubs(tmp_path)
