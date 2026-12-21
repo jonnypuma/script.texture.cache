@@ -103,12 +103,17 @@ from webserver import (
     web_scheme_for_run,
 )
 
+from db_cleaner import (
+    run_db_cleaner_cmd,
+    run_db_cleaner_ui,
+)
+
 DROPFILE_FILENAME = "drop_invalid.json"
 LIVE_STATUS_MIN_INTERVAL = 3.0
 
 DESTRUCTIVE_COMMANDS = frozenset({
     "P", "R", "Xd", "d", "purge", "purgetest", "remove", "C", "lC", "set", "testset",
-    "aclean", "vclean", "fixurls", "watched",
+    "aclean", "vclean", "fixurls", "watched", "cleandb",
     "power", "exec", "execw", "play", "playw",
 })
 
@@ -134,6 +139,7 @@ PRESETS = [
     ("Prune delete (P)", "P"),
     ("Remove orphaned files (R)", "R"),
     ("QA check (qa)", "qa{media}"),
+    ("Clean Texture DB (cleandb)", "cleandb"),
     ("Library stats (stats)", "stats"),
     ("Custom sequence (from settings)", None),
 ]
@@ -157,6 +163,7 @@ COMMAND_LABELS = {
     "ascan": "Scan audio library",
     "aclean": "Clean audio library",
     "fixurls": "Fix artwork URLs",
+    "cleandb": "Clean Texture DB",
     "config": "Show config",
     "version": "Show version",
     "power": "Power",
@@ -205,6 +212,7 @@ PICKER_COMMANDS = [
     ("Scan audio library (ascan)", "ascan", False),
     ("Clean audio library (aclean)", "aclean", False),
     ("Fix artwork URLs (fixurls)", "fixurls", False),
+    ("Clean Texture DB (cleandb)", "cleandb", False),
     ("Show config (config)", "config", False),
     ("Show version (version)", "version", False),
 ]
@@ -411,6 +419,7 @@ def show_tools_help():
         % tools_dir
     )
     choices = [
+        _localized(30213, "Clean Texture Database"),
         _localized(30050, "Run fixurls"),
         _localized(30051, "View CLI tools help"),
         _localized(30067, "Show tools folder"),
@@ -418,10 +427,12 @@ def show_tools_help():
     ]
     idx = xbmcgui.Dialog().select(_localized(30053, "Tools"), choices)
     if idx == 0:
-        run_commands(["fixurls"])
+        run_db_cleaner_ui(run_commands_fn=run_commands)
     elif idx == 1:
-        xbmcgui.Dialog().textviewer(_localized(30053, "Tools"), help_text)
+        run_commands(["fixurls"])
     elif idx == 2:
+        xbmcgui.Dialog().textviewer(_localized(30053, "Tools"), help_text)
+    elif idx == 3:
         xbmcgui.Dialog().ok(_localized(30067, "Show tools folder"), tools_dir)
 
 
@@ -511,12 +522,21 @@ def _describe_command(cmd):
     return cmd
 
 
+def _is_destructive_command(cmd):
+    base = _command_base(cmd)
+    if base not in DESTRUCTIVE_COMMANDS:
+        return False
+    if base == "cleandb" and "dryrun" in {t.lower() for t in cmd.split()[1:]}:
+        return False
+    return True
+
+
 def confirm_destructive(commands):
     if not commands:
         return True
     background = _get_bool("run_in_background", False)
     destructive = _get_bool("confirm_destructive", True) and any(
-        _command_base(cmd) in DESTRUCTIVE_COMMANDS for cmd in commands
+        _is_destructive_command(cmd) for cmd in commands
     )
     if not destructive and not background:
         return True
@@ -1113,8 +1133,34 @@ def _run_commands_locked(commands, interactive=True, run_source="gui", extra_arg
 
         def run_in_thread():
             try:
-                texturecache.addon_entry(argv)
-                result["exit_code"] = 0
+                if _command_base(cmd) == "cleandb":
+                    tokens = {t.lower() for t in argv_cmd[1:]}
+                    dry_run = "dryrun" in tokens
+                    check_http = "http" in tokens
+
+                    def _db_progress(pct, message):
+                        texturecache.progress_percent = pct
+                        texturecache.progress_message = message
+
+                    def _db_log(report_text):
+                        if output_file:
+                            try:
+                                with open(output_file, "a", encoding="utf-8") as f:
+                                    f.write(report_text + "\n\n")
+                            except (IOError, OSError):
+                                pass
+
+                    run_db_cleaner_cmd(
+                        dry_run=dry_run,
+                        check_http=check_http,
+                        log_fn=_db_log,
+                        progress_cb=_db_progress,
+                        cancel_cb=lambda: texturecache.stopped.is_set(),
+                    )
+                    result["exit_code"] = 0
+                else:
+                    texturecache.addon_entry(argv)
+                    result["exit_code"] = 0
             except SystemExit as e:
                 code = getattr(e, "code", 1)
                 if code is None:
@@ -1331,6 +1377,7 @@ def show_main_menu():
         items = [
             ("preset", _localized(30001, "Run preset…")),
             ("custom", _localized(30002, "Run custom sequence")),
+            ("cleandb", _localized(30213, "Clean Texture Database…")),
             ("bg", "%s: %s" % (_localized(30127, "Run in background"), "On" if bg else "Off")),
             ("status", _localized(30072, "Background run status")),
         ]
@@ -1358,6 +1405,9 @@ def show_main_menu():
             continue
         if action == "custom":
             run_commands()
+            continue
+        if action == "cleandb":
+            run_db_cleaner_ui(run_commands_fn=run_commands)
             continue
         if action == "bg":
             toggle_run_in_background()
@@ -1413,6 +1463,8 @@ if __name__ == "__main__":
         run_service_tick()
     elif arg == "tools":
         show_tools_help()
+    elif arg == "cleandb":
+        run_db_cleaner_ui(run_commands_fn=run_commands)
     elif arg == "run":
         run_commands()
     elif arg == "settings":

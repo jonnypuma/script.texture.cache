@@ -544,3 +544,19 @@ msgstr "Running"
 msgctxt "#30196"
 msgid "Due now"
 msgstr "Due now"
+
+msgctxt "#30210"
+msgid "Quick scan (missing thumbnails + broken local/network files)"
+msgstr "Quick scan (missing thumbnails + broken local/network files)"
+
+msgctxt "#30211"
+msgid "Deep scan (+ check HTTP/HTTPS URLs for 404/410)"
+msgstr "Deep scan (+ check HTTP/HTTPS URLs for 404/410)"
+
+msgctxt "#30212"
+msgid "Full clean (Prune non-library URLs + Clean Texture DB + Orphans)"
+msgstr "Full clean (Prune non-library URLs + Clean Texture DB + Orphans)"
+
+msgctxt "#30213"
+msgid "Clean Texture Database"
+msgstr "Clean Texture Database"

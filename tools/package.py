@@ -12,6 +12,7 @@ REQUIRED_PATHS = (
     "common.py",
     "context.py",
     "context_handler.py",
+    "db_cleaner.py",
     "main.py",
     "results_ui.py",
     "service.py",

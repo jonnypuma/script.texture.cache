@@ -2,6 +2,12 @@
 
 All notable changes to Texture Cache Utility (`script.texture.cache`) are documented here.
 
+## 2.1.0 — 2026-12-21
+
+- Add **Clean Texture Database** (`db_cleaner.py` / `cleandb` command) to scan `Textures13.db` for missing or 0-byte thumbnail files, broken local/VFS source URLs, dead HTTP/HTTPS URLs (`404`/`410`), and orphaned `sizes` rows, with preview, WAL-safe SQLite `.backup()` (`Textures13.db.bak`), `run.lock` protection, and HTTP URL deduplication
+- Add **Clean Texture Database…** to the main menu and **Tools…** menu (including a prompt to enable `Allow prune delete (P)` when running **Full clean**), plus `cleandb` (`cleandb http` / `cleandb dryrun`) in presets, the command picker, scheduled sequences, and `commands_help.txt`
+- Add `.gitignore` and remove tracked `__pycache__/*.pyc` bytecode files from git
+
 ## 2.0.9 — 2026-12-05
 
 - Add **Video (movies, sets, TV shows)**, **Audio (albums, artists, songs)**, and separate **All media (skip songs)** / **All media (including songs)** options to the Media type picker

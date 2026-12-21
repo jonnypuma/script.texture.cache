@@ -4,11 +4,11 @@
 
 A Kodi addon that provides a GUI wrapper for [Milhouse's texturecache](https://github.com/xbmc/texturecache) — the utility for managing and refreshing the Kodi texture cache (Textures13.db and Thumbnails folder).
 
-**Current version: 2.0.9** — see [CHANGELOG.md](CHANGELOG.md).
+**Current version: 2.1.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
-- **Launch menu** — presets, custom sequence, background toggle, background status, last results, export, tools, settings
+- **Launch menu** — presets, custom sequence, Clean Texture Database, background toggle, background status, last results, export, tools, settings
 - **Command presets** with optional media-type scope (movies, TV, music, …). **Import local artwork** refreshes items from local NFO and artwork, then caches them
 - **Safety** — confirm destructive commands, prune dry-run default, preflight webserver checks
 - **Real progress** — live status and percent from texturecache during long runs
@@ -99,6 +99,7 @@ See `texturecache.cfg.defaults` for more options.
 | `R` | Find and delete orphaned files |
 | `qa` | QA check (missing plot, artwork, etc.) |
 | `qax` | Refresh items from local NFO and artwork. See [qax](#qax-refresh-local-artwork-and-metadata) below |
+| `cleandb` | Clean missing/0-byte thumbnails, broken local/VFS URLs, and orphaned `sizes` rows in `Textures13.db` (`cleandb http` also checks HTTP 404/410; `cleandb dryrun` previews only) |
 | `vscan` | Scan video library |
 | `vclean` | Clean video library |
 

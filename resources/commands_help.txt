@@ -68,6 +68,7 @@ update,    update                          Update script (disabled in addon mode
 fupdate
 notify     notify title message            GUI notification
 fixurls    fixurls                         Fix mangled URLs
+cleandb    cleandb [http] [dryrun]         Clean missing/0-byte thumbs, broken URLs & orphan sizes in Textures13.db
 profiles   profiles                        List profiles
 
 ADDON COMMAND SEQUENCE FORMAT

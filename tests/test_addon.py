@@ -391,6 +391,101 @@ def test_refresh_next_scheduled_display_skips_unchanged(tmp_path):
     assert not any("next scheduled run is" in m for m in logs)
 
 
+def test_db_cleaner_scan_and_clean(tmp_path):
+    _install_kodi_stubs(tmp_path)
+    import importlib
+    import sqlite3
+    from urllib.parse import quote
+    import common
+    import db_cleaner
+    importlib.reload(common)
+    importlib.reload(db_cleaner)
+
+    thumb_dir = tmp_path / "Thumbnails"
+    (thumb_dir / "a").mkdir(parents=True)
+    db_path = tmp_path / "Textures13.db"
+
+    # Existing and missing local source files
+    valid_src = tmp_path / "valid_poster.jpg"
+    valid_src.write_bytes(b"img")
+    missing_src = tmp_path / "deleted_poster.jpg"
+
+    # Cached thumbnail files
+    (thumb_dir / "a" / "valid.jpg").write_bytes(b"1234")
+    (thumb_dir / "a" / "broken_src.jpg").write_bytes(b"1234")
+    (thumb_dir / "a" / "zero.jpg").write_bytes(b"")
+    (thumb_dir / "a" / "virtual.jpg").write_bytes(b"1234")
+    (thumb_dir / "a" / "dead_http.jpg").write_bytes(b"1234")
+    (thumb_dir / "a" / "dead_http2.jpg").write_bytes(b"1234")
+    (thumb_dir / "a" / "live_http.jpg").write_bytes(b"1234")
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE texture (id INTEGER PRIMARY KEY, url TEXT, cachedurl TEXT)")
+    conn.execute("CREATE TABLE sizes (idtexture INTEGER, size INTEGER)")
+    rows = [
+        (1, str(valid_src), "a/valid.jpg"),
+        (2, "image://%s/" % quote(str(missing_src), safe=""), "a/broken_src.jpg"),
+        (3, str(valid_src), "a/missing_thumb.jpg"),
+        (4, str(valid_src), "a/zero.jpg"),
+        (5, "image://video@%2Fmissing%2Fvideo.mkv/", "a/virtual.jpg"),
+        (6, "https://example.invalid/404.jpg", "a/dead_http.jpg"),
+        (7, "https://example.invalid/200.jpg", "a/live_http.jpg"),
+        (8, "https://example.invalid/404.jpg", "a/dead_http2.jpg"),
+    ]
+    conn.executemany("INSERT INTO texture (id, url, cachedurl) VALUES (?, ?, ?)", rows)
+    conn.executemany(
+        "INSERT INTO sizes (idtexture, size) VALUES (?, ?)",
+        [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (999, 1)],
+    )
+    conn.commit()
+    conn.close()
+
+    probed_urls = []
+    orig_check = db_cleaner._check_http_url
+    try:
+        def _fake_check(url, timeout=5.0, stop_event=None):
+            probed_urls.append(url)
+            return (True, "HTTP 404") if "404.jpg" in url else (False, "HTTP 200")
+
+        db_cleaner._check_http_url = _fake_check
+        scan = db_cleaner.scan_texture_db(str(db_path), str(thumb_dir), check_files=True, check_http=True)
+    finally:
+        db_cleaner._check_http_url = orig_check
+
+    # Duplicate 404.jpg rows (6 and 8) must only be probed once
+    assert probed_urls.count("https://example.invalid/404.jpg") == 1
+    assert scan["total_textures"] == 8
+    assert {x["id"] for x in scan["missing_cache"]} == {3, 4}
+    assert {x["id"] for x in scan["broken_files"]} == {2}
+    assert {x["id"] for x in scan["broken_http"]} == {6, 8}
+    assert scan["orphan_sizes"] == 1
+
+    clean = db_cleaner.clean_texture_db(str(db_path), scan)
+    assert os.path.isfile(clean["backup_path"])
+    assert clean["deleted_textures"] == 5
+    assert clean["deleted_sizes"] == 6
+    assert clean["deleted_files"] == 4  # zero.jpg, broken_src.jpg, dead_http.jpg, dead_http2.jpg
+
+    # Backup snapshot contains all 8 original rows even under WAL mode
+    bak_conn = sqlite3.connect(clean["backup_path"])
+    assert bak_conn.execute("SELECT COUNT(*) FROM texture").fetchone()[0] == 8
+    bak_conn.close()
+
+    conn = sqlite3.connect(str(db_path))
+    remaining_ids = {r[0] for r in conn.execute("SELECT id FROM texture").fetchall()}
+    remaining_sizes = {r[0] for r in conn.execute("SELECT idtexture FROM sizes").fetchall()}
+    conn.close()
+    assert remaining_ids == {1, 5, 7}
+    assert remaining_sizes == {1, 5, 7}
+
+    import main
+    importlib.reload(main)
+    assert main._is_destructive_command("cleandb") is True
+    assert main._is_destructive_command("cleandb http") is True
+    assert main._is_destructive_command("cleandb dryrun") is False
+
+
 def test_package_build_zip(tmp_path):
     from tools.package import build_zip
 
@@ -404,6 +499,7 @@ def test_package_build_zip(tmp_path):
         assert "script.texture.cache/addon.xml" in names
         assert "script.texture.cache/resources/settings.xml" in names
         assert "script.texture.cache/webserver.py" in names
+        assert "script.texture.cache/db_cleaner.py" in names
         assert "script.texture.cache/results_ui.py" in names
         assert "script.texture.cache/context_handler.py" in names
         assert "script.texture.cache/tools/package.py" not in names
