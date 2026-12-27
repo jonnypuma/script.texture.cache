@@ -2,6 +2,7 @@
 """Scan and clean stale or broken entries from Kodi's Textures13.db."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
 import shutil
 import sqlite3
@@ -27,6 +28,8 @@ from common import (
 
 USER_AGENT = "Kodi-TextureCache-Cleaner/1.0"
 HTTP_DEAD_CODES = frozenset({404, 410})
+NETWORK_VFS_SCHEMES = ("smb://", "nfs://", "ftp://", "sftp://", "dav://", "davs://", "upnp://")
+ALL_VFS_SCHEMES = NETWORK_VFS_SCHEMES + ("special://",)
 
 
 def find_textures_db():
@@ -92,11 +95,20 @@ def unwrap_texture_url(url):
     low = raw.lower()
     if low.startswith(("http://", "https://")):
         return "http", raw
-    if low.startswith(("androidapp://", "pvr://", "plugin://", "addons://", "resource://")):
+    if low.startswith((
+        "androidapp://",
+        "pvr://",
+        "plugin://",
+        "addons://",
+        "resource://",
+        "special://skin/",
+    )):
         return "skip", ""
-    if low.startswith(("smb://", "nfs://", "ftp://", "sftp://", "dav://", "davs://", "upnp://", "special://")):
+    if low.startswith(ALL_VFS_SCHEMES):
         return "file", raw
-    if os.path.isabs(raw) or (len(raw) >= 3 and raw[1] == ":" and raw[2] in ("\\", "/")):
+    if raw.startswith("\\\\") or os.path.isabs(raw) or (
+        len(raw) >= 3 and raw[1] == ":" and raw[2] in ("\\", "/")
+    ):
         return "file", raw
     return "skip", ""
 
@@ -124,10 +136,124 @@ def _cached_file_status(thumb_dir, cachedurl):
     return "missing", full
 
 
+def _get_kodi_source_roots():
+    """Return configured Kodi media source paths sorted longest-first."""
+    roots = []
+    for media in ("video", "music", "pictures", "files"):
+        query = {
+            "jsonrpc": "2.0",
+            "method": "Files.GetSources",
+            "params": {"media": media},
+            "id": 1,
+        }
+        try:
+            raw = xbmc.executeJSONRPC(json.dumps(query))
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            continue
+        sources = (data.get("result") or {}).get("sources") or []
+        for entry in sources:
+            src_file = (entry or {}).get("file") or ""
+            if not src_file:
+                continue
+            if src_file.lower().startswith("multipath://"):
+                parts = [unquote(p) for p in src_file[12:].split("/") if p]
+            else:
+                parts = [src_file]
+            for part in parts:
+                cleaned = part.strip()
+                if cleaned:
+                    roots.append(cleaned)
+    unique = sorted(set(roots), key=lambda p: len(p), reverse=True)
+    return unique
+
+
+def _extract_source_root(path, configured_roots=None):
+    """Return (root_path, is_mount_or_share) for offline/unmounted root protection."""
+    norm_slash = path.replace("\\", "/")
+    norm_low = norm_slash.lower()
+
+    for src in (configured_roots or ()):
+        src_slash = src.replace("\\", "/").rstrip("/")
+        if not src_slash:
+            continue
+        src_low = src_slash.lower()
+        if norm_low == src_low or norm_low.startswith(src_low + "/"):
+            return src, True
+
+    if norm_low.startswith(NETWORK_VFS_SCHEMES):
+        scheme_end = path.find("://") + 3
+        scheme = path[:scheme_end]
+        parts = [p for p in path[scheme_end:].split("/") if p]
+        if len(parts) >= 2:
+            return "%s%s/%s/" % (scheme, parts[0], parts[1]), True
+        if len(parts) == 1:
+            return "%s%s/" % (scheme, parts[0]), True
+        return path, True
+
+    if norm_low.startswith("special://"):
+        parts = [p for p in path[10:].split("/") if p]
+        if parts:
+            return "special://%s/" % parts[0], False
+        return path, False
+
+    if path.startswith("\\\\") or (path.startswith("//") and not path.startswith("///")):
+        sep = "\\" if path.startswith("\\\\") else "/"
+        parts = [p for p in norm_slash.lstrip("/").split("/") if p]
+        if len(parts) >= 2:
+            return "%s%s%s%s%s" % (sep * 2, parts[0], sep, parts[1], sep), True
+        return path, True
+
+    if len(path) >= 3 and path[1] == ":" and path[2] in ("\\", "/"):
+        return path[:2] + os.sep, False
+
+    if norm_slash.startswith("/"):
+        segs = [s for s in norm_slash.split("/") if s]
+        if len(segs) >= 4 and segs[0] == "run" and segs[1] == "media":
+            return "/run/media/%s/%s" % (segs[2], segs[3]), True
+        if len(segs) >= 3 and segs[0] == "var" and segs[1] == "media":
+            return "/var/media/%s" % segs[2], True
+        if len(segs) >= 2 and segs[0] in ("mnt", "media", "Volumes"):
+            return "/%s/%s" % (segs[0], segs[1]), True
+        return "/", False
+
+    return "", False
+
+
+def _root_is_reachable(root, is_mount_or_share):
+    """Return True if the share/drive/mountpoint root is online and mounted."""
+    if not root:
+        return True
+    low = root.lower()
+    if low.startswith(ALL_VFS_SCHEMES):
+        try:
+            if xbmcvfs.exists(root):
+                return True
+        except Exception:
+            return True
+        if hasattr(xbmcvfs, "listdir"):
+            try:
+                dirs, files = xbmcvfs.listdir(root)
+                if dirs or files:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    if not os.path.isdir(root):
+        return False
+    if is_mount_or_share:
+        try:
+            return len(os.listdir(root)) > 0
+        except OSError:
+            return False
+    return True
+
+
 def _source_file_exists(path):
     """Check whether a local or Kodi VFS file path exists."""
     low = path.lower()
-    if not low.startswith(("smb://", "nfs://", "ftp://", "sftp://", "dav://", "davs://", "upnp://", "special://")):
+    if not low.startswith(ALL_VFS_SCHEMES):
         return os.path.exists(path)
     try:
         return bool(xbmcvfs.exists(path))
@@ -198,6 +324,9 @@ def scan_texture_db(
     broken_files = []
     broken_http = []
     http_candidates = []
+    skipped_offline = {}
+    root_reachability = {}
+    configured_roots = _get_kodi_source_roots() if check_files else []
 
     for idx, (tex_id, url, cachedurl) in enumerate(rows):
         if cancel_cb and cancel_cb():
@@ -219,6 +348,13 @@ def scan_texture_db(
 
         kind, target = unwrap_texture_url(url)
         if kind == "file" and check_files:
+            root, is_mount = _extract_source_root(target, configured_roots)
+            if root:
+                if root not in root_reachability:
+                    root_reachability[root] = _root_is_reachable(root, is_mount)
+                if not root_reachability[root]:
+                    skipped_offline[root] = skipped_offline.get(root, 0) + 1
+                    continue
             if not _source_file_exists(target):
                 broken_files.append({
                     "id": tex_id,
@@ -285,6 +421,7 @@ def scan_texture_db(
         "missing_cache": missing_cache,
         "broken_files": broken_files,
         "broken_http": broken_http,
+        "skipped_offline": skipped_offline,
         "orphan_sizes": int(orphan_sizes or 0),
         "cancelled": bool(cancel_cb and cancel_cb()),
     }
@@ -405,6 +542,7 @@ def format_scan_report(scan_result, clean_result=None):
     missing_cache = scan_result.get("missing_cache") or []
     broken_files = scan_result.get("broken_files") or []
     broken_http = scan_result.get("broken_http") or []
+    skipped_offline = scan_result.get("skipped_offline") or {}
     orphan_sizes = scan_result.get("orphan_sizes", 0)
 
     lines = [
@@ -417,6 +555,14 @@ def format_scan_report(scan_result, clean_result=None):
         "Broken HTTP URLs (404/410): %d" % len(broken_http),
         "Orphaned sizes rows: %d" % orphan_sizes,
     ]
+    if skipped_offline:
+        skipped_total = sum(skipped_offline.values())
+        lines.append(
+            "Skipped (offline/unmounted sources): %d row(s) across %d source(s)"
+            % (skipped_total, len(skipped_offline))
+        )
+        for root_path, count in sorted(skipped_offline.items()):
+            lines.append("  - %s (%d)" % (root_path, count))
     if scan_result.get("cancelled"):
         lines.append("Note: Scan was cancelled before completion.")
 

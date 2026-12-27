@@ -486,6 +486,107 @@ def test_db_cleaner_scan_and_clean(tmp_path):
     assert main._is_destructive_command("cleandb dryrun") is False
 
 
+def test_db_cleaner_skips_offline_shares_and_skin_urls(tmp_path):
+    _install_kodi_stubs(tmp_path)
+    import importlib
+    import sqlite3
+    import xbmcvfs
+    import common
+    import db_cleaner
+    importlib.reload(common)
+    importlib.reload(db_cleaner)
+
+    # special://skin/ is skipped by unwrap_texture_url
+    assert db_cleaner.unwrap_texture_url("special://skin/extras/bg.jpg") == ("skip", "")
+
+    thumb_dir = tmp_path / "Thumbnails"
+    (thumb_dir / "b").mkdir(parents=True)
+    for name in ("nas1.jpg", "nas2.jpg", "unmounted.jpg", "skin.jpg"):
+        (thumb_dir / "b" / name).write_bytes(b"1234")
+
+    # Simulate an unmounted empty mountpoint directory
+    empty_mount = tmp_path / "empty_nas_mount"
+    empty_mount.mkdir()
+
+    # Simulate VFS where smb://sleeping-nas/movies/ is unreachable
+    xbmcvfs.exists = lambda p: False
+
+    db_path = tmp_path / "Textures13.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE texture (id INTEGER PRIMARY KEY, url TEXT, cachedurl TEXT)")
+    conn.execute("CREATE TABLE sizes (idtexture INTEGER, size INTEGER)")
+    rows = [
+        (1, "smb://sleeping-nas/movies/FilmA/poster.jpg", "b/nas1.jpg"),
+        (2, "smb://sleeping-nas/movies/FilmB/poster.jpg", "b/nas2.jpg"),
+        (3, str(empty_mount / "FilmC" / "poster.jpg"), "b/unmounted.jpg"),
+        (4, "special://skin/backgrounds/default.jpg", "b/skin.jpg"),
+    ]
+    conn.executemany("INSERT INTO texture (id, url, cachedurl) VALUES (?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+
+    orig_sources = db_cleaner._get_kodi_source_roots
+    try:
+        db_cleaner._get_kodi_source_roots = lambda: [str(empty_mount)]
+        scan = db_cleaner.scan_texture_db(str(db_path), str(thumb_dir), check_files=True, check_http=False)
+    finally:
+        db_cleaner._get_kodi_source_roots = orig_sources
+
+    assert scan["broken_files"] == []
+    assert scan["skipped_offline"].get("smb://sleeping-nas/movies/") == 2
+    assert scan["skipped_offline"].get(str(empty_mount)) == 1
+    report = db_cleaner.format_scan_report(scan)
+    assert "Skipped (offline/unmounted sources): 3 row(s) across 2 source(s)" in report
+
+
+def test_ipv6_webserver_formatting_and_addon_metadata(tmp_path):
+    _, settings_store = _install_kodi_stubs(tmp_path)
+    import importlib
+    import common
+    import webserver
+    importlib.reload(common)
+    importlib.reload(webserver)
+
+    assert webserver.format_host_for_url("::1") == "[::1]"
+    assert webserver.format_host_for_url("[fd00::10]") == "[fd00::10]"
+    assert webserver.format_host_for_url("192.168.1.20") == "192.168.1.20"
+    assert webserver.format_host_for_url("kodi.local") == "kodi.local"
+
+    settings_store["webserver_use_kodi"] = False
+    settings_store["webserver_host"] = "[::1]"
+    settings_store["webserver_port"] = "8080"
+    settings_store["webserver_scheme"] = webserver.SCHEME_HTTP
+    host, port, _, _ = webserver.get_webserver_config()
+    assert host == "::1"
+    assert port == "8080"
+
+    pinged_urls = []
+    orig_ping_url = webserver._ping_url
+    try:
+        def _fake_ping(url, user, password, timeout, insecure=False):
+            pinged_urls.append(url)
+            return True, "Connected to %s" % url
+
+        webserver._ping_url = _fake_ping
+        ok, msg = webserver.ping_webserver(timeout=1.0)
+    finally:
+        webserver._ping_url = orig_ping_url
+
+    assert ok is True
+    assert pinged_urls == ["http://[::1]:8080/jsonrpc"]
+    assert "http://[::1]:8080/jsonrpc" in msg
+
+    # Verify addon.xml Kodi 19+ compatibility and metadata URLs
+    tree = ET.parse(os.path.join(REPO_ROOT, "addon.xml"))
+    root = tree.getroot()
+    py_import = root.find("./requires/import[@addon='xbmc.python']")
+    assert py_import is not None and py_import.get("version") == "3.0.0"
+    source_text = (root.findtext("./extension[@point='xbmc.addon.metadata']/source") or "").strip()
+    website_text = (root.findtext("./extension[@point='xbmc.addon.metadata']/website") or "").strip()
+    assert source_text.startswith("https://github.com/")
+    assert website_text.startswith("https://")
+
+
 def test_package_build_zip(tmp_path):
     from tools.package import build_zip
 

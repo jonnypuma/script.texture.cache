@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Validate XML, translations, and Python syntax
+        run: |
+          python -c "
+          import glob, py_compile, xml.etree.ElementTree as ET
+          for xml_path in ('addon.xml', 'resources/settings.xml'):
+              ET.parse(xml_path)
+          for po_path in glob.glob('resources/language/*/strings.po'):
+              text = open(po_path, encoding='utf-8').read()
+              assert 'msgctxt \"#30000\"' in text, po_path
+          for py_path in glob.glob('*.py') + glob.glob('tools/*.py') + glob.glob('tests/*.py'):
+              py_compile.compile(py_path, doraise=True)
+          print('Validation passed')
+          "
+
+      - name: Run unit tests
+        run: python -m pytest -v
+
+      - name: Verify Kodi ZIP packaging
+        run: python tools/package.py -o /tmp/script.texture.cache.zip

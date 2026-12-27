@@ -2,6 +2,14 @@
 
 All notable changes to Texture Cache Utility (`script.texture.cache`) are documented here.
 
+## 2.1.1 — 2026-12-22
+
+- Protect `cleandb` against sleeping NAS shares and unmounted drives by checking share/mount root reachability (`Files.GetSources`, SMB/NFS shares, and mountpoints) once per root and skipping unreachable sources instead of flagging their artwork as broken
+- Skip `special://skin/` URLs in `cleandb` so inactive-skin paths are never misclassified as missing files
+- Set `xbmc.python` import in `addon.xml` to `3.0.0` for Kodi 19 (Matrix) through Kodi 21+ compatibility, and update `<source>` and `<website>` URLs
+- Bracket IPv6 host literals (e.g. `::1` → `[::1]`) in `webserver.py` and `texturecache.py` web server connections
+- Add GitHub Actions CI workflow (`.github/workflows/ci.yml`) for XML/PO/syntax validation, `pytest`, and ZIP packaging checks
+
 ## 2.1.0 — 2026-12-21
 
 - Add **Clean Texture Database** (`db_cleaner.py` / `cleandb` command) to scan `Textures13.db` for missing or 0-byte thumbnail files, broken local/VFS source URLs, dead HTTP/HTTPS URLs (`404`/`410`), and orphaned `sizes` rows, with preview, WAL-safe SQLite `.backup()` (`Textures13.db.bak`), `run.lock` protection, and HTTP URL deduplication

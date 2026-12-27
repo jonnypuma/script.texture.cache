@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="script.texture.cache" name="Texture Cache Utility" version="2.1.0" provider-name="Skippy-McSkipface">
+<addon id="script.texture.cache" name="Texture Cache Utility" version="2.1.1" provider-name="Skippy-McSkipface">
     <requires>
-        <import addon="xbmc.python" version="3.0.1"/>
+        <import addon="xbmc.python" version="3.0.0"/>
     </requires>
     <extension point="xbmc.python.script" library="main.py">
         <provides>executable</provides>
@@ -18,15 +18,15 @@
     <extension point="xbmc.addon.metadata">
         <platform>all</platform>
         <license>GPL-2.0-or-later</license>
-        <source>script.texture.cache</source>
-        <website>https://kodi.tv</website>
+        <source>https://github.com/jonnypuma/script.texture.cache</source>
+        <website>https://jonnypuma.github.io/#/script.texture.cache</website>
         <assets>
             <icon>icon.png</icon>
             <fanart>fanart.jpg</fanart>
         </assets>
         <summary lang="en_GB">Kodi GUI wrapper (script.texture.cache) for Milhouse texturecache</summary>
         <description lang="en_GB">Texture Cache Utility (script.texture.cache) is a Kodi GUI wrapper for Milhouse's texturecache. Cache artwork, prune, clean orphans, and run QA from Kodi with presets, progress, cancel, scheduled maintenance, and a library context menu. Bundled engine: https://github.com/xbmc/texturecache</description>
-        <news lang="en_GB">2.1.0: Add Clean Texture Database (cleandb) to scan and remove missing/0-byte thumbnails, broken local/VFS source URLs, dead HTTP 404/410 URLs, and orphaned sizes rows from Textures13.db with automatic backup.</news>
+        <news lang="en_GB">2.1.1: Protect cleandb against sleeping NAS / unmounted shares and special://skin/ paths, fix Kodi 19+ xbmc.python version &amp; addon metadata, support IPv6 web server hosts, and add GitHub Actions CI.</news>
         <reuselanguageinvoker>false</reuselanguageinvoker>
     </extension>
 </addon>

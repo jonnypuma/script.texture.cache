@@ -2241,7 +2241,10 @@ class MyJSONComms(object):
   def getWeb(self):
     if not self.myweb or self.config.WEB_SINGLESHOT:
       if self.myweb: self.myweb.close()
-      endpoint = "%s:%s" % (self.config.KODI_HOST, self.config.WEB_PORT)
+      _web_host = str(self.config.KODI_HOST or "localhost")
+      if ":" in _web_host and not (_web_host.startswith("[") and _web_host.endswith("]")):
+        _web_host = "[%s]" % _web_host
+      endpoint = "%s:%s" % (_web_host, self.config.WEB_PORT)
       if getattr(self.config, "WEB_HTTPS", False):
         kwargs = {"timeout": self.connecttimeout}
         try:

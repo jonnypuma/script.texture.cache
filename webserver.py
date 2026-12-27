@@ -39,6 +39,23 @@ def _setting_value(setting_id):
     return result.get("result", {}).get("value")
 
 
+def format_host_for_url(host):
+    """Wrap bare IPv6 literals in brackets for HTTP/HTTPS URL construction."""
+    h = (host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h
+    if ":" in h:
+        return "[%s]" % h
+    return h
+
+
+def _strip_host_brackets(host):
+    h = (host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h[1:-1]
+    return h
+
+
 def get_webserver_config():
     """Host/port/user/password for texturecache. Default: this Kodi's settings."""
     use_kodi = _get_bool("webserver_use_kodi", True)
@@ -55,7 +72,7 @@ def get_webserver_config():
             password = "" if password in (None,) else str(password)
         return "localhost", port, user, password
     return (
-        _get_setting("webserver_host", "localhost"),
+        _strip_host_brackets(_get_setting("webserver_host", "localhost")) or "localhost",
         _get_setting("webserver_port", "8080"),
         _get_setting("webserver_username", ""),
         _get_setting("webserver_password", ""),
@@ -114,6 +131,7 @@ def ping_webserver(timeout=5.0):
     """JSON-RPC ping using Auto / HTTP / HTTPS setting."""
     global _resolved_http_scheme
     host, port, user, password = get_webserver_config()
+    url_host = format_host_for_url(host)
     schemes = _ping_schemes()
 
     def _do():
@@ -121,7 +139,7 @@ def ping_webserver(timeout=5.0):
 
         last_msg = "Web server check failed."
         for scheme in schemes:
-            url = "%s://%s:%s/jsonrpc" % (scheme, host, port)
+            url = "%s://%s:%s/jsonrpc" % (scheme, url_host, port)
             try:
                 ok, msg = _ping_url(url, user, password, timeout, insecure=(scheme == "https"))
                 if ok:
@@ -156,7 +174,7 @@ def ping_webserver(timeout=5.0):
     thread.start()
     thread.join(timeout * max(len(schemes), 1) + 1.5)
     if box["result"] is None:
-        return False, "Timed out connecting to web server at %s:%s." % (host, port)
+        return False, "Timed out connecting to web server at %s:%s." % (url_host, port)
     ok, msg, scheme = box["result"]
     if ok and scheme:
         _resolved_http_scheme = scheme
